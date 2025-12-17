@@ -1,0 +1,235 @@
+from docx import Document
+import os
+
+def extract_text_from_docx(file_path):
+    try:
+        doc = Document(file_path)
+        text = ""
+        for para in doc.paragraphs:
+            text += para.text + "\n"
+        return text
+    except Exception as e:
+        print(f"Lỗi đọc file DOCX {file_path}: {e}")
+        return ""
+
+def extract_text_from_md(file_path):
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            return f.read()
+    except Exception as e:
+        print(f"Lỗi đọc file Markdown {file_path}: {e}")
+        return ""
+
+def extract_text_from_file(file_path):
+    # Chỉ xử lý .md và .docx
+    if file_path.endswith('.md'):
+        return extract_text_from_md(file_path)
+    elif file_path.endswith('.docx'):
+        return extract_text_from_docx(file_path)
+    else:
+        return ""
+
+        from sentence_transformers import SentenceTransformer
+import faiss
+import numpy as np
+import torch
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+import os
+
+# 1. Cấu hình thiết bị
+device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+print(f"Using device: {device}")
+
+# 2. Cấu hình bộ chia văn bản
+text_splitter = RecursiveCharacterTextSplitter(
+    chunk_size=500, chunk_overlap=50, length_function=len, separators=["\n\n", "\n", " ", ""]
+)
+
+# 3. Tải model Embedding
+model = SentenceTransformer('BAAI/bge-m3')
+
+# 4. Định nghĩa thư mục
+doc_dir = 'data'      # Thư mục chứa file markdown của bạn
+bin_dir = 'bins'
+chunk_dir = 'chunks'
+
+# Tạo thư mục output nếu chưa có
+os.makedirs(bin_dir, exist_ok=True)
+os.makedirs(chunk_dir, exist_ok=True)
+
+# 5. Quét file và tạo Index
+if not os.path.exists(doc_dir):
+    print(f"❌ Thư mục '{doc_dir}' không tồn tại. Hãy tạo thư mục và upload file .md vào đó.")
+else:
+    print(f"📂 Đang quét thư mục: {doc_dir}...")
+
+    files_found = 0
+    for file_name in os.listdir(doc_dir):
+        file_path = os.path.join(doc_dir, file_name)
+
+        # Chỉ chấp nhận file .md và .docx
+        if file_name.endswith(('.md', '.docx')):
+            files_found += 1
+            print(f"Processing: {file_name}")
+
+            # Trích xuất text
+            text = extract_text_from_file(file_path)
+
+            if not text.strip():
+                print(f"⚠️ File rỗng hoặc lỗi: {file_name}")
+                continue
+
+            # Chia nhỏ văn bản (Chunking)
+            chunks = text_splitter.split_text(text)
+
+            # Tạo embedding
+            embeddings = model.encode(chunks, show_progress_bar=False, batch_size=32)
+
+            # Tạo chỉ mục FAISS
+            dimension = embeddings.shape[1]
+            index = faiss.IndexFlatL2(dimension)
+            index.add(np.array(embeddings))
+
+            # Lưu index (.bin)
+            bin_file = os.path.join(bin_dir, f'faiss_index_{file_name}.bin')
+            faiss.write_index(index, bin_file)
+
+            # Lưu nội dung chunks (.txt) để chatbot đọc lại nội dung gốc
+            chunk_file = os.path.join(chunk_dir, f'chunks_{file_name}.txt')
+            with open(chunk_file, 'w', encoding='utf-8') as f:
+                for chunk in chunks:
+                    f.write(chunk + '\n---\n')
+
+            print(f"✅ Xong: {file_name}")
+
+    if files_found == 0:
+        print("⚠️ Không tìm thấy file .md hay .docx nào trong thư mục 'data'.")
+
+
+        import google.generativeai as genai
+from sentence_transformers import SentenceTransformer
+import faiss
+import numpy as np
+import torch
+import os
+from typing import List, Dict, Optional
+from dataclasses import dataclass
+from google.colab import userdata # Import userdata for Colab secrets
+
+# ============================================================================
+# CẤU HÌNH
+# ============================================================================
+
+@dataclass
+class AppConfig:
+    """Cấu hình ứng dụng"""
+    GEMINI_MODEL: str = "gemini-2.5-flash-lite"
+    TEMPERATURE: float = 0.7
+    EMBEDDING_MODEL: str = "BAAI/bge-m3"
+    TOP_K: int = 5
+    BIN_DIR: str = "bins"
+    CHUNK_DIR: str = "chunks"
+
+    SYSTEM_PROMPT: str = """Bạn là trợ lý ảo thông minh, hỗ trợ trả lời câu hỏi dựa trên tài liệu được cung cấp.
+    Hãy trả lời ngắn gọn, súc tích và chính xác bằng tiếng Việt.
+    Nếu thông tin không có trong tài liệu, hãy nói rõ là bạn không tìm thấy thông tin."""
+
+# ============================================================================
+# LOGIC TÌM KIẾM & CHAT
+# ============================================================================
+
+class VectorSearchManager:
+    def __init__(self, config: AppConfig):
+        self.config = config
+        self.indices = {}
+        self.chunks_dict = {}
+        self.model = None
+        self.device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+
+    def initialize(self):
+        print("🔄 Đang tải mô hình embedding...")
+        self.model = SentenceTransformer(self.config.EMBEDDING_MODEL, device=self.device)
+
+        print("🔄 Đang tải dữ liệu index...")
+        if not os.path.exists(self.config.BIN_DIR):
+            print("❌ Không tìm thấy thư mục bins.")
+            return False
+
+        count = 0
+        for bin_file in os.listdir(self.config.BIN_DIR):
+            if bin_file.endswith('.bin'):
+                key = bin_file.replace('faiss_index_', '').replace('.bin', '')
+                self.indices[key] = faiss.read_index(os.path.join(self.config.BIN_DIR, bin_file))
+
+                chunk_path = os.path.join(self.config.CHUNK_DIR, f'chunks_{key}.txt')
+                if os.path.exists(chunk_path):
+                    with open(chunk_path, 'r', encoding='utf-8') as f:
+                        self.chunks_dict[key] = f.read().split('\n---\n')[:-1]
+                    count += 1
+
+        print(f"✅ Đã tải {count} bộ dữ liệu.")
+        return count > 0
+
+    def search(self, query: str):
+        query_embedding = self.model.encode([query])
+        results = []
+
+        for key, index in self.indices.items():
+            if key in self.chunks_dict:
+                D, I = index.search(query_embedding, self.config.TOP_K)
+                for dist, idx in zip(D[0], I[0]):
+                    if 0 <= idx < len(self.chunks_dict[key]):
+                        results.append((dist, self.chunks_dict[key][idx], key))
+
+        # Sắp xếp theo độ tương đồng (distance thấp nhất là tốt nhất với L2)
+        results.sort(key=lambda x: x[0])
+        return results[:self.config.TOP_K]
+
+def main():
+    api_key = userdata.get('GEMINI_API_KEY')
+
+    if not api_key:
+        print("🔑 Google API Key không tìm thấy trong Colab secrets. Vui lòng thêm vào.")
+        return
+
+    genai.configure(api_key=api_key)
+    config = AppConfig()
+    searcher = VectorSearchManager(config)
+
+    if not searcher.initialize():
+        return
+
+    model = genai.GenerativeModel(config.GEMINI_MODEL)
+
+    print("\n" + "="*50)
+    print("🤖 CHATBOT RAG (MARKDOWN DATA) SẴN SÀNG!")
+    print("="*50 + "\n")
+
+    while True:
+        query = input("🙋 Bạn: ")
+        if query.lower() in ['exit', 'quit', 'q']:
+            break
+
+        print("🔍 Đang tìm kiếm...")
+        results = searcher.search(query)
+
+        if not results:
+            print("⚠️ Không tìm thấy thông tin liên quan.")
+            continue
+
+        context = "\n\n".join([r[1] for r in results])
+        sources = list(set([r[2] for r in results]))
+
+        prompt = f"{config.SYSTEM_PROMPT}\n\nThông tin tham khảo:\n{context}\n\nCâu hỏi: {query}\nTrả lời:"
+
+        try:
+            response = model.generate_content(prompt)
+            print("\n🤖 Bot:", response.text)
+            print("-" * 30)
+            print("📚 Nguồn:", ", ".join(sources))
+            print("-" * 30 + "\n")
+        except Exception as e:
+            print(f"❌ Lỗi API: {e}")
+
+if __name__ == "__main__":
+    main()
