@@ -20,12 +20,24 @@ with st.sidebar:
         GOOGLE_API_KEY = st.text_input("Enter Google API Key", type="password")
     
     st.divider()
+    st.markdown("### Knowledge Base")
+    uploaded_files = st.file_uploader("Upload Policy Docs", accept_multiple_files=True, type=['md', 'docx'])
+    if uploaded_files:
+        if not os.path.exists(RAGConfig.DOC_DIR):
+            os.makedirs(RAGConfig.DOC_DIR)
+        for uploaded_file in uploaded_files:
+            with open(os.path.join(RAGConfig.DOC_DIR, uploaded_file.name), "wb") as f:
+                f.write(uploaded_file.getbuffer())
+        st.success(f"Uploaded {len(uploaded_files)} files. Please Re-build.")
+
     st.markdown("### RAG Status")
     if st.button("Re-build Knowledge Base"):
         with st.spinner("Building index..."):
             rag = VectorSearchManager()
             rag.build_index()
             st.success("Index built successfully!")
+            st.cache_resource.clear()
+            st.rerun()
 
 # Initialize Managers
 @st.cache_resource
@@ -97,11 +109,17 @@ if prompt := st.chat_input("Ask about budget policies or employee spending..."):
         # 3. Single LLM Call
         context_str = "\n".join(context_parts)
         
+        # Build Chat History (exclude current prompt which is added at the end)
+        history_str = "\n".join([f"{msg['role'].upper()}: {msg['content']}" for msg in st.session_state.messages[:-1]])
+
         system_instruction = f"""You are a helpful Corporate Budget Assistant.
         Answer the user's question using ONLY the provided context below.
         
         CONTEXT:
         {context_str}
+        
+        CHAT HISTORY:
+        {history_str}
         
         INSTRUCTIONS:
         1. If the user asks about an employee, use the "DATABASE RECORD" section.

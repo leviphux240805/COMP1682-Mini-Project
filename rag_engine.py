@@ -5,25 +5,26 @@ import torch
 from sentence_transformers import SentenceTransformer
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from docx import Document
-from dotenv import load_dotenv
+from dataclasses import dataclass
+from typing import List, Dict, Any
 
-load_dotenv()
-
-# Configuration
+@dataclass
 class RAGConfig:
-    EMBEDDING_MODEL = "BAAI/bge-m3"
-    DOC_DIR = "data"
-    BIN_DIR = "bins"
-    CHUNK_DIR = "chunks"
-    CHUNK_SIZE = 500
-    CHUNK_OVERLAP = 50
-    DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
+    DOC_DIR: str = "data"
+    BIN_DIR: str = "bins"
+    CHUNK_DIR: str = "chunks"
+    EMBEDDING_MODEL: str = "BAAI/bge-m3"
+    CHUNK_SIZE: int = 500
+    CHUNK_OVERLAP: int = 50
+    TOP_K: int = 3
 
-# File Extraction
 def extract_text_from_docx(file_path):
     try:
         doc = Document(file_path)
-        return "\n".join([para.text for para in doc.paragraphs])
+        text = ""
+        for para in doc.paragraphs:
+            text += para.text + "\n"
+        return text
     except Exception as e:
         print(f"Error reading DOCX {file_path}: {e}")
         return ""
@@ -41,104 +42,95 @@ def extract_text_from_file(file_path):
         return extract_text_from_md(file_path)
     elif file_path.endswith('.docx'):
         return extract_text_from_docx(file_path)
-    return ""
+    else:
+        return ""
 
-# Vector Search Engine
 class VectorSearchManager:
     def __init__(self):
+        self.config = RAGConfig()
         self.indices = {}
         self.chunks_dict = {}
         self.model = None
+        self.device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+        
+        # Ensure directories exist
+        os.makedirs(self.config.DOC_DIR, exist_ok=True)
+        os.makedirs(self.config.BIN_DIR, exist_ok=True)
+        os.makedirs(self.config.CHUNK_DIR, exist_ok=True)
 
     def initialize(self):
-        print("🔄 Loading embedding model...")
-        self.model = SentenceTransformer(RAGConfig.EMBEDDING_MODEL, device=RAGConfig.DEVICE)
-
-        print("🔄 Loading indices...")
-        if not os.path.exists(RAGConfig.BIN_DIR):
-            os.makedirs(RAGConfig.BIN_DIR)
+        print(f"Using device: {self.device}")
+        try:
+            self.model = SentenceTransformer(self.config.EMBEDDING_MODEL, device=self.device)
+        except Exception as e:
+            print(f"Error loading model: {e}")
             return False
 
-        files_loaded = 0
-        for bin_file in os.listdir(RAGConfig.BIN_DIR):
+        if not os.path.exists(self.config.BIN_DIR):
+            return False
+
+        count = 0
+        for bin_file in os.listdir(self.config.BIN_DIR):
             if bin_file.endswith('.bin'):
                 key = bin_file.replace('faiss_index_', '').replace('.bin', '')
                 try:
-                    self.indices[key] = faiss.read_index(os.path.join(RAGConfig.BIN_DIR, bin_file))
+                    self.indices[key] = faiss.read_index(os.path.join(self.config.BIN_DIR, bin_file))
                     
-                    chunk_path = os.path.join(RAGConfig.CHUNK_DIR, f'chunks_{key}.txt')
+                    chunk_path = os.path.join(self.config.CHUNK_DIR, f'chunks_{key}.txt')
                     if os.path.exists(chunk_path):
                         with open(chunk_path, 'r', encoding='utf-8') as f:
-                            self.chunks_dict[key] = f.read().split('\n---\n')[:-1]
-                        files_loaded += 1
+                            content = f.read()
+                            # Split using the separator defined in build_index
+                            self.chunks_dict[key] = content.split('\n---\n')[:-1] 
+                        count += 1
                 except Exception as e:
-                    print(f"Error loading index for {key}: {e}")
-        
-        print(f"✅ Loaded {files_loaded} document indices.")
-        return files_loaded > 0
+                    print(f"Error loading index {key}: {e}")
 
-    def get_filenames(self):
-        return list(os.listdir(RAGConfig.DOC_DIR))
+        return count > 0
 
     def build_index(self):
-        print("🔄 Building indices from data directory...")
-        if not os.path.exists(RAGConfig.DOC_DIR):
-            os.makedirs(RAGConfig.DOC_DIR)
-            print("Created data directory. Please add files.")
-            return
-
-        os.makedirs(RAGConfig.BIN_DIR, exist_ok=True)
-        os.makedirs(RAGConfig.CHUNK_DIR, exist_ok=True)
-
         if not self.model:
-             self.model = SentenceTransformer(RAGConfig.EMBEDDING_MODEL, device=RAGConfig.DEVICE)
-
+            self.model = SentenceTransformer(self.config.EMBEDDING_MODEL, device=self.device)
+            
         text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=RAGConfig.CHUNK_SIZE, 
-            chunk_overlap=RAGConfig.CHUNK_OVERLAP,
-            length_function=len,
+            chunk_size=self.config.CHUNK_SIZE, 
+            chunk_overlap=self.config.CHUNK_OVERLAP, 
+            length_function=len, 
             separators=["\n\n", "\n", " ", ""]
         )
-
-        for file_name in os.listdir(RAGConfig.DOC_DIR):
-            if not file_name.endswith(('.md', '.docx')):
-                continue
-            
-            print(f"Processing {file_name}...")
-            file_path = os.path.join(RAGConfig.DOC_DIR, file_name)
-            text = extract_text_from_file(file_path)
-            
-            if not text.strip():
-                continue
-
-            chunks = text_splitter.split_text(text)
-            if not chunks:
-                 continue
-
-            embeddings = self.model.encode(chunks, show_progress_bar=True, batch_size=32)
-            
-            dimension = embeddings.shape[1]
-            index = faiss.IndexFlatL2(dimension)
-            index.add(np.array(embeddings))
-
-            # Save Index
-            faiss.write_index(index, os.path.join(RAGConfig.BIN_DIR, f'faiss_index_{file_name}.bin'))
-            
-            # Save Chunks
-            with open(os.path.join(RAGConfig.CHUNK_DIR, f'chunks_{file_name}.txt'), 'w', encoding='utf-8') as f:
-                for chunk in chunks:
-                    f.write(chunk + '\n---\n')
-            
-            print(f"✅ Indexed {file_name}")
         
-        # Reload indices after building
-        self.initialize()
+        files_processed = 0
+        for file_name in os.listdir(self.config.DOC_DIR):
+            if file_name.endswith(('.md', '.docx')):
+                file_path = os.path.join(self.config.DOC_DIR, file_name)
+                text = extract_text_from_file(file_path)
+                
+                if not text.strip():
+                    continue
+                    
+                chunks = text_splitter.split_text(text)
+                if not chunks:
+                    continue
+                    
+                embeddings = self.model.encode(chunks, show_progress_bar=False, batch_size=32)
+                
+                dimension = embeddings.shape[1]
+                index = faiss.IndexFlatL2(dimension)
+                index.add(np.array(embeddings))
+                
+                faiss.write_index(index, os.path.join(self.config.BIN_DIR, f'faiss_index_{file_name}.bin'))
+                
+                with open(os.path.join(self.config.CHUNK_DIR, f'chunks_{file_name}.txt'), 'w', encoding='utf-8') as f:
+                    for chunk in chunks:
+                        f.write(chunk + '\n---\n')
+                
+                files_processed += 1
+        return files_processed
 
-    def search(self, query, top_k=3):
-        if not self.indices:
-            print("⚠️ No indices loaded.")
+    def search(self, query: str, top_k: int = 3) -> List[Dict]:
+        if not self.model or not self.indices:
             return []
-
+            
         query_embedding = self.model.encode([query])
         results = []
 
@@ -155,11 +147,3 @@ class VectorSearchManager:
 
         results.sort(key=lambda x: x['score'])
         return results[:top_k]
-
-if __name__ == "__main__":
-    # Test script
-    rag = VectorSearchManager()
-    rag.build_index()
-    res = rag.search("What is the budget for WFH?")
-    for r in res:
-        print(f"[{r['score']:.4f}] {r['source']}: {r['content'][:100]}...")
