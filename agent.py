@@ -126,6 +126,15 @@ if prompt := st.chat_input("Ask about budget policies or employee spending..."):
         2. If the user asks about general limits/rules, use the "POLICY DOCUMENTS" section.
         3. If the information is missing, polite state that you don't know based on the available data.
         4. Be concise and professional.
+        5. **ELIGIBILITY CHECK (What-if Analysis)**:
+           If the user asks if they can spend money or buy an item (e.g., "Can I buy X?", "Is $500 for Y allowed?"):
+           - This is a simulation. DO NOT create a claim.
+           - Check "POLICY DOCUMENTS" for allowability.
+           - Check "DATABASE RECORD" for remaining budget.
+           - Output format:
+             * **Status**: [Eligible / Not Eligible]
+             * **Reason**: [Policy rule or Budget limit explanation]
+             * **Remaining**: [Current balance for category]
         """
         
         full_prompt = f"{system_instruction}\n\nUSER QUESTION: {prompt}"
